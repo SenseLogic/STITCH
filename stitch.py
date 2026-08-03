@@ -28,8 +28,9 @@ class ClipSpec:
 class OutputJob:
 
     output_video_file_path: Path;
-    output_width_pixels: int;
-    output_height_pixels: int;
+    # FFmpeg scale() width/height texts: None = omit (native size); "-1"/"-2"/positive pixels.
+    output_scale_width_text: str | None;
+    output_scale_height_text: str | None;
     clip_spec_array: list[ ClipSpec ];
 
 # ~~
@@ -96,20 +97,145 @@ def parse_video_file_path_and_clip_vf_string(
     ) -> tuple[ str, str ]:
 
     stripped_text = video_file_path_and_clip_vf_text.strip();
+    part_text_array = [ part_text.strip() for part_text in stripped_text.split( "|" ) ];
 
-    if ( "|" not in stripped_text ):
+    if ( not part_text_array ):
 
-        return stripped_text, "";
+        raise ValueError( f"empty video path: {video_file_path_and_clip_vf_text!r}" );
 
-    path_text, clip_vf_text = stripped_text.split( "|", 1 );
-    path_text = path_text.strip();
-    clip_vf_text = clip_vf_text.strip();
+    path_text = part_text_array[ 0 ];
 
     if ( not path_text ):
 
         raise ValueError( f"empty video path before '|': {video_file_path_and_clip_vf_text!r}" );
 
-    return path_text, clip_vf_text;
+    filter_list = [ part_text for part_text in part_text_array[ 1 : ] if part_text ];
+
+    for filter_index, filter_text in enumerate( filter_list ):
+
+        if ( filter_text.startswith( "crop " ) ):
+
+            # crop left right top bottom
+            # => crop=iw-left-right:ih-top-bottom:left:top
+            crop_part_array = filter_text.split( " " );
+
+            if ( len( crop_part_array ) != 5 ):
+
+                raise ValueError(
+                    f"crop filter expects 4 margins (left right top bottom): {filter_text!r}"
+                    );
+
+            left_expression_text = translate_crop_margin_expression( crop_part_array[ 1 ], "iw" );
+            right_expression_text = translate_crop_margin_expression( crop_part_array[ 2 ], "iw" );
+            top_expression_text = translate_crop_margin_expression( crop_part_array[ 3 ], "ih" );
+            bottom_expression_text = translate_crop_margin_expression( crop_part_array[ 4 ], "ih" );
+
+            filter_list[ filter_index ] = (
+                f"crop=iw-{left_expression_text}-{right_expression_text}"
+                f":ih-{top_expression_text}-{bottom_expression_text}"
+                f":{left_expression_text}:{top_expression_text}"
+                );
+
+    return path_text, ",".join( filter_list );
+
+# ~~
+
+def translate_crop_margin_expression(
+    margin_value_text: str,
+    size_token_text: str
+    ) -> str:
+
+    stripped_margin_value_text = margin_value_text.strip();
+
+    if ( not stripped_margin_value_text ):
+
+        raise ValueError( "empty crop margin value" );
+
+    try:
+
+        float( stripped_margin_value_text );
+
+    except ValueError as error:
+
+        raise ValueError( f"invalid crop margin value: {margin_value_text!r}" ) from error;
+
+    # Dot => fraction of iw/ih; otherwise pixel count.
+    if ( "." in stripped_margin_value_text ):
+
+        return f"{size_token_text}*{stripped_margin_value_text}";
+
+    return stripped_margin_value_text;
+
+# ~~
+
+def parse_output_scale_dimension_text(
+    dimension_value_text: str,
+    dimension_name_text: str,
+    csv_row_index: int
+    ) -> str | None:
+
+    stripped_dimension_value_text = dimension_value_text.strip();
+
+    if ( not stripped_dimension_value_text ):
+
+        return None;
+
+    try:
+
+        dimension_value = int( stripped_dimension_value_text );
+
+    except ValueError as error:
+
+        raise ValueError(
+            f"Invalid output {dimension_name_text} on CSV line {csv_row_index}: {dimension_value_text!r}"
+            ) from error;
+
+    # FFmpeg scale(): -1 / -2 keep aspect ratio (-2 also forces divisible by 2).
+    if ( ( dimension_value == -1 )
+         or ( dimension_value == -2 )
+         or ( dimension_value > 0 ) ):
+
+        return str( dimension_value );
+
+    raise ValueError(
+        f"Output {dimension_name_text} must be -1, -2, or a positive pixel size "
+        f"on CSV line {csv_row_index}: {dimension_value_text!r}"
+        );
+
+# ~~
+
+def build_scale_filter_string(
+    output_scale_width_text: str | None,
+    output_scale_height_text: str | None
+    ) -> str | None:
+
+    if ( ( output_scale_width_text is None )
+         and ( output_scale_height_text is None ) ):
+
+        return None;
+
+    # One-sided size: default the other side to -2 (aspect-preserving, even).
+    width_text = ( output_scale_width_text if ( output_scale_width_text is not None ) else "-2" );
+    height_text = ( output_scale_height_text if ( output_scale_height_text is not None ) else "-2" );
+
+    return f"scale={width_text}:{height_text}:flags=lanczos";
+
+# ~~
+
+def format_output_scale_label(
+    output_scale_width_text: str | None,
+    output_scale_height_text: str | None
+    ) -> str:
+
+    if ( ( output_scale_width_text is None )
+         and ( output_scale_height_text is None ) ):
+
+        return "native";
+
+    width_text = ( output_scale_width_text if ( output_scale_width_text is not None ) else "-2" );
+    height_text = ( output_scale_height_text if ( output_scale_height_text is not None ) else "-2" );
+
+    return f"{width_text}x{height_text}";
 
 # ~~
 
@@ -161,15 +287,7 @@ def load_csv_output_job_array(
 
                 continue;
 
-            if ( len( stripped_cell_array ) < 3 ):
-
-                raise ValueError(
-                    f"Expected 3 columns on CSV line {csv_row_index}; got {len( stripped_cell_array )}: {stripped_cell_array!r}"
-                    );
-
             source_video_file_path_text = stripped_cell_array[ 0 ];
-            starting_time_text = stripped_cell_array[ 1 ];
-            ending_time_text = stripped_cell_array[ 2 ];
 
             if ( source_video_file_path_text.startswith( ">>" ) ):
 
@@ -179,42 +297,50 @@ def load_csv_output_job_array(
                         f"No clip rows before output marker on CSV line {csv_row_index}"
                         );
 
+                # Allow: >>out.mp4 | >>out.mp4,1920 | >>out.mp4,,1080 | >>out.mp4,1920,-2
+                padded_output_cell_array = list( stripped_cell_array );
+
+                while ( len( padded_output_cell_array ) < 3 ):
+
+                    padded_output_cell_array.append( "" );
+
                 output_video_file_path_text = source_video_file_path_text[ 2 : ].strip();
 
-                if ( ( not output_video_file_path_text )
-                     or ( not starting_time_text )
-                     or ( not ending_time_text ) ):
+                if ( not output_video_file_path_text ):
 
-                    raise ValueError( f"Missing value(s) on output marker line {csv_row_index}" );
+                    raise ValueError( f"Missing output path on output marker line {csv_row_index}" );
 
-                try:
-
-                    output_width_pixels = int( starting_time_text );
-                    output_height_pixels = int( ending_time_text );
-
-                except ValueError as error:
-
-                    raise ValueError(
-                        f"Invalid output size on CSV line {csv_row_index}: {starting_time_text!r}, {ending_time_text!r}"
-                        ) from error;
-
-                if ( output_width_pixels <= 0 ) or ( output_height_pixels <= 0 ):
-
-                    raise ValueError(
-                        f"Output width/height must be positive on CSV line {csv_row_index}"
-                        );
+                output_scale_width_text = parse_output_scale_dimension_text(
+                    padded_output_cell_array[ 1 ],
+                    "width",
+                    csv_row_index
+                    );
+                output_scale_height_text = parse_output_scale_dimension_text(
+                    padded_output_cell_array[ 2 ],
+                    "height",
+                    csv_row_index
+                    );
 
                 output_video_file_path = ( csv_folder_path / output_video_file_path_text ).resolve();
                 output_job_array.append(
                     OutputJob(
                         output_video_file_path = output_video_file_path,
-                        output_width_pixels = output_width_pixels,
-                        output_height_pixels = output_height_pixels,
+                        output_scale_width_text = output_scale_width_text,
+                        output_scale_height_text = output_scale_height_text,
                         clip_spec_array = pending_clip_spec_array
                         )
                     );
                 pending_clip_spec_array = [];
                 continue;
+
+            if ( len( stripped_cell_array ) < 3 ):
+
+                raise ValueError(
+                    f"Expected 3 columns on CSV line {csv_row_index}; got {len( stripped_cell_array )}: {stripped_cell_array!r}"
+                    );
+
+            starting_time_text = stripped_cell_array[ 1 ];
+            ending_time_text = stripped_cell_array[ 2 ];
 
             if ( ( not source_video_file_path_text )
                  or ( not starting_time_text )
@@ -248,12 +374,12 @@ def load_csv_output_job_array(
     if ( pending_clip_spec_array ):
 
         raise ValueError(
-            "CSV ends with clip row(s) but no trailing >>output,width,height marker row"
+            "CSV ends with clip row(s) but no trailing >>output marker row"
             );
 
     if ( not output_job_array ):
 
-        raise ValueError( "CSV contains no output blocks (need clip rows followed by >>output,width,height)" );
+        raise ValueError( "CSV contains no output blocks (need clip rows followed by >>output)" );
 
     return output_job_array;
 
@@ -278,7 +404,7 @@ def build_argument_parser(
         );
 
     argument_parser.add_argument(
-        "--ffmpeg",
+        "--ffmpeg-folder",
         default = "",
         help = (
             "Folder containing ffmpeg.exe and ffprobe.exe (Windows) or ffmpeg and ffprobe (Unix). "
@@ -287,17 +413,17 @@ def build_argument_parser(
         );
 
     argument_parser.add_argument(
-        "--quality",
+        "--compression",
         type = int,
-        default = 23,
-        help = "Video encoding quality as x264 CRF (lower is better, default: 23)"
+        default = 20,
+        help = "Video compression as x264 CRF (lower is better, default: 20)"
         );
 
     argument_parser.add_argument(
         "input_data_file_path",
         help = (
             "CSV path (no header row): each row is video path (optionally |filter), start time, end time; "
-            "or >>output_path,width,height to flush clips to that output"
+            "or >>output_path[,width[,height]] to flush clips (scale dims optional, FFmpeg-style -1/-2 allowed)"
             )
         );
 
@@ -410,9 +536,11 @@ def encode_clip(
     ffmpeg_executable_path_text: str,
     ffprobe_executable_path_text: str,
     clip_spec: ClipSpec,
-    target_video_params: VideoParams,
+    target_fps: float,
+    output_scale_width_text: str | None,
+    output_scale_height_text: str | None,
     output_video_file_path: Path,
-    quality_crf: int
+    video_compression: int
     ) -> None:
 
     input_has_audio = has_audio_stream(
@@ -432,21 +560,31 @@ def encode_clip(
 
     # Use trim/atrim instead of -ss/-t to avoid odd PTS/DTS artifacts around cut points,
     # which can manifest as a "held" first frame after concatenation.
-    fps_text = f"{target_video_params.fps:.6f}".rstrip( "0" ).rstrip( "." );
-    scale_text = f"scale={target_video_params.width}:{target_video_params.height}:flags=lanczos";
-    core_video_filter_string = ",".join(
-        [
-            f"trim=start={start_seconds_text}:duration={duration_seconds_text}",
-            "setpts=PTS-STARTPTS",
-            f"fps={fps_text}",
-            scale_text,
-            ]
-        );
+    # User filters (crop, etc.) run before scale so they apply in source pixels.
+    # setsar=1 makes stored DAR match the final frame width/height after crop/scale.
+    fps_text = f"{target_fps:.6f}".rstrip( "0" ).rstrip( "." );
+    video_filter_part_array = [
+        f"trim=start={start_seconds_text}:duration={duration_seconds_text}",
+        "setpts=PTS-STARTPTS",
+        f"fps={fps_text}",
+        ];
     user_video_filter_string = clip_spec.clip_video_filter_string.strip();
+
     if ( user_video_filter_string ):
-        full_video_filter_string = f"{core_video_filter_string},{user_video_filter_string}";
-    else:
-        full_video_filter_string = core_video_filter_string;
+
+        video_filter_part_array.append( user_video_filter_string );
+
+    scale_filter_string = build_scale_filter_string(
+        output_scale_width_text,
+        output_scale_height_text
+        );
+
+    if ( scale_filter_string is not None ):
+
+        video_filter_part_array.append( scale_filter_string );
+
+    video_filter_part_array.append( "setsar=1" );
+    full_video_filter_string = ",".join( video_filter_part_array );
 
     command_array = [
         ffmpeg_executable_path_text,
@@ -485,7 +623,7 @@ def encode_clip(
             "-preset",
             "veryfast",
             "-crf",
-            str( quality_crf ),
+            str( video_compression ),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -504,7 +642,7 @@ def concat_segments_reencode(
     ffmpeg_executable_path_text: str,
     concat_list_file_path: Path,
     output_video_file_path: Path,
-    quality_crf: int
+    video_compression: int
     ) -> None:
 
     command_array = [
@@ -522,12 +660,14 @@ def concat_segments_reencode(
         str( concat_list_file_path ),
         "-fflags",
         "+genpts",
+        "-vf",
+        "setsar=1",
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        str( quality_crf ),
+        str( video_compression ),
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -549,7 +689,7 @@ def main(
 
     parsed_argument_object = build_argument_parser().parse_args( argument_array );
 
-    ffmpeg_folder_path_text = str( parsed_argument_object.ffmpeg or "" ).strip();
+    ffmpeg_folder_path_text = str( parsed_argument_object.ffmpeg_folder or "" ).strip();
 
     if ( ffmpeg_folder_path_text ):
         ffmpeg_executable_path_text = resolve_tool_from_folder( ffmpeg_folder_path_text, "ffmpeg" );
@@ -557,12 +697,12 @@ def main(
     else:
         ffmpeg_executable_path_text = "ffmpeg";
         ffprobe_executable_path_text = "ffprobe";
-    quality_crf = int( parsed_argument_object.quality );
+    video_compression = int( parsed_argument_object.compression );
 
-    if ( ( quality_crf < 0 )
-         or ( quality_crf > 51 ) ):
+    if ( ( video_compression < 0 )
+         or ( video_compression > 51 ) ):
 
-        raise ValueError( "--quality must be between 0 and 51 (x264 CRF)" );
+        raise ValueError( "--compression must be between 0 and 51 (x264 CRF)" );
 
     input_csv_file_path = Path( parsed_argument_object.input_data_file_path ).resolve();
 
@@ -587,21 +727,20 @@ def main(
             temporary_folder_path = Path( temporary_folder_path_text );
             segment_video_file_path_array: list[ Path ] = [];
 
-            # Frame rate from the first clip in this block; size from the CSV >> marker.
+            # Frame rate from the first clip in this block; optional scale from the CSV >> marker.
             probed_video_params = probe_video_params(
                 ffprobe_executable_path_text = ffprobe_executable_path_text,
                 video_file_path = clip_spec_array[ 0 ].source_video_file_path
                 );
-            target_video_params = VideoParams(
-                width = output_job.output_width_pixels,
-                height = output_job.output_height_pixels,
-                fps = probed_video_params.fps
+            output_scale_label_text = format_output_scale_label(
+                output_job.output_scale_width_text,
+                output_job.output_scale_height_text
                 );
             print(
                 (
                     f"Output job {output_job_index + 1}/{len( output_job_array )}: "
-                    f"{output_video_file_path} -> {target_video_params.width}x{target_video_params.height} "
-                    f"@ {target_video_params.fps:.3f}fps ({len( clip_spec_array )} clip(s))"
+                    f"{output_video_file_path} -> {output_scale_label_text} "
+                    f"@ {probed_video_params.fps:.3f}fps ({len( clip_spec_array )} clip(s))"
                     ),
                 flush = True
                 );
@@ -617,9 +756,11 @@ def main(
                     ffmpeg_executable_path_text = ffmpeg_executable_path_text,
                     ffprobe_executable_path_text = ffprobe_executable_path_text,
                     clip_spec = clip_spec,
-                    target_video_params = target_video_params,
+                    target_fps = probed_video_params.fps,
+                    output_scale_width_text = output_job.output_scale_width_text,
+                    output_scale_height_text = output_job.output_scale_height_text,
                     output_video_file_path = segment_video_file_path,
-                    quality_crf = quality_crf
+                    video_compression = video_compression
                     );
 
                 segment_video_file_path_array.append( segment_video_file_path );
@@ -646,7 +787,7 @@ def main(
                 ffmpeg_executable_path_text = ffmpeg_executable_path_text,
                 concat_list_file_path = concat_list_file_path,
                 output_video_file_path = output_video_file_path,
-                quality_crf = quality_crf
+                video_compression = video_compression
                 );
 
     return 0;

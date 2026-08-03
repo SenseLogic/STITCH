@@ -1,1 +1,1 @@
-python ../stitch.py --ffmpeg "%TOOL%\FFMPEG\bin" --quality 23 IN/data.csv
+python ../stitch.py --ffmpeg-folder "%TOOL%\FFMPEG\bin" --compression 23 IN/data.csv
